@@ -105,6 +105,9 @@ pub enum Error {
     /// [`keys_match`]: crate::crypto::signer::CertifiedKey::keys_match
     InconsistentKeys(InconsistentKeys),
 
+    /// The caller misused the rustls API.
+    ApiMisuse(ApiMisuse),
+
     /// Any other error.
     ///
     /// This variant should only be used when the error is not better described by a more
@@ -1008,6 +1011,7 @@ impl fmt::Display for Error {
                 write!(f, "keys may not be consistent: {why:?}")
             }
             Self::General(err) => write!(f, "unexpected error: {err}"),
+            Self::ApiMisuse(err) => write!(f, "API misuse: {err}"),
             Self::Other(err) => write!(f, "other error: {err}"),
         }
     }
@@ -1027,6 +1031,53 @@ impl std::error::Error for Error {}
 impl From<rand::GetRandomFailed> for Error {
     fn from(_: rand::GetRandomFailed) -> Self {
         Self::FailedToGetRandomBytes
+    }
+}
+
+/// Describes cases of API misuse
+///
+/// Variants here should be sufficiently detailed that the action needed is clear.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq)]
+pub enum ApiMisuse {
+    /// [`Nonce::to_array()`][] called with incorrect array size.
+    ///
+    /// The nonce length does not match the requested array size `N`.
+    ///
+    /// [`Nonce::to_array()`]: crate::crypto::cipher::Nonce::to_array()
+    NonceArraySizeMismatch {
+        /// The expected array size (type parameter N)
+        expected: usize,
+        /// The actual nonce length
+        actual: usize,
+    },
+
+    /// [`Iv::new()`][] called with a value that exceeds the maximum IV length.
+    ///
+    /// The IV length must not exceed [`Iv::MAX_LEN`][].
+    ///
+    /// [`Iv::new()`]: crate::crypto::cipher::Iv::new()
+    /// [`Iv::MAX_LEN`]: crate::crypto::cipher::Iv::MAX_LEN
+    IvLengthExceedsMaximum {
+        /// The actual IV length provided
+        actual: usize,
+        /// The maximum allowed IV length
+        maximum: usize,
+    },
+}
+
+impl fmt::Display for ApiMisuse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{self:?}")
+    }
+}
+
+#[cfg(feature = "std")]
+impl std::error::Error for ApiMisuse {}
+
+impl From<ApiMisuse> for Error {
+    fn from(e: ApiMisuse) -> Self {
+        Self::ApiMisuse(e)
     }
 }
 
