@@ -528,6 +528,80 @@ fn config_builder_for_client_rejects_empty_kx_groups() {
 }
 
 #[test]
+fn config_builders_validate_every_enabled_tls13_iv_length() {
+    use rustls::crypto::cipher::{
+        AeadKey, Iv, MessageDecrypter, MessageEncrypter, Tls13AeadAlgorithm,
+        UnsupportedOperationError,
+    };
+
+    // Config builders should only need the AEAD's declared IV length.
+    struct TestAead(usize);
+    impl Tls13AeadAlgorithm for TestAead {
+        fn iv_len(&self) -> usize {
+            self.0
+        }
+        fn key_len(&self) -> usize {
+            unreachable!()
+        }
+        fn encrypter(&self, _: AeadKey, _: Iv) -> Box<dyn MessageEncrypter> {
+            unreachable!()
+        }
+        fn decrypter(&self, _: AeadKey, _: Iv) -> Box<dyn MessageDecrypter> {
+            unreachable!()
+        }
+        fn extract_keys(
+            &self,
+            _: AeadKey,
+            _: Iv,
+        ) -> Result<rustls::ConnectionTrafficSecrets, UnsupportedOperationError> {
+            unreachable!()
+        }
+    }
+
+    let base = cipher_suite::TLS13_AES_128_GCM_SHA256
+        .tls13()
+        .unwrap();
+    for (aead, valid) in [
+        (&TestAead(0), false),
+        (&TestAead(7), false),
+        (&TestAead(8), true),
+        (&TestAead(12), true),
+        (&TestAead(16), true),
+        (&TestAead(17), false),
+        (&TestAead(usize::MAX), false),
+    ] {
+        let suite = Box::leak(Box::new(rustls::Tls13CipherSuite {
+            common: rustls::crypto::CipherSuiteCommon { ..base.common },
+            aead_alg: aead,
+            ..*base
+        }));
+        let mut provider = provider::default_provider();
+        provider
+            .cipher_suites
+            .push(SupportedCipherSuite::Tls13(suite));
+        let provider = Arc::new(provider);
+        assert_eq!(
+            ClientConfig::builder_with_provider(provider.clone())
+                .with_safe_default_protocol_versions()
+                .is_ok(),
+            valid
+        );
+        assert_eq!(
+            ServerConfig::builder_with_provider(provider.clone())
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .is_ok(),
+            valid
+        );
+        #[cfg(feature = "tls12")]
+        assert!(
+            ClientConfig::builder_with_provider(provider)
+                .with_protocol_versions(&[&rustls::version::TLS12])
+                .is_ok()
+        );
+    }
+}
+
+#[test]
 fn config_builder_for_client_rejects_empty_cipher_suites() {
     assert_eq!(
         ClientConfig::builder_with_provider(

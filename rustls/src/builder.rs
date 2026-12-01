@@ -5,6 +5,7 @@ use core::marker::PhantomData;
 
 use crate::client::EchMode;
 use crate::crypto::CryptoProvider;
+use crate::crypto::cipher::Iv;
 use crate::error::Error;
 use crate::msgs::handshake::ALL_KEY_EXCHANGE_ALGORITHMS;
 use crate::sync::Arc;
@@ -210,9 +211,19 @@ impl<S: ConfigSide> ConfigBuilder<S, WantsVersions> {
     ) -> Result<ConfigBuilder<S, WantsVerifier>, Error> {
         let mut any_usable_suite = false;
         for suite in &self.provider.cipher_suites {
-            if versions.contains(&suite.version()) {
-                any_usable_suite = true;
-                break;
+            if !versions.contains(&suite.version()) {
+                continue;
+            }
+            any_usable_suite = true;
+            if let Some(tls13) = suite.tls13() {
+                let iv_len = tls13.aead_alg.iv_len();
+                if !(8..=Iv::MAX_LEN).contains(&iv_len) {
+                    return Err(Error::General(format!(
+                        "TLS 1.3 cipher suite {:?} specifies an IV length of {iv_len} bytes (expected 8..={})",
+                        suite.suite(),
+                        Iv::MAX_LEN
+                    )));
+                }
             }
         }
 

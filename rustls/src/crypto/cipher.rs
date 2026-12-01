@@ -5,7 +5,7 @@ use core::fmt;
 use zeroize::Zeroize;
 
 use crate::enums::{ContentType, ProtocolVersion};
-use crate::error::Error;
+use crate::error::{ApiMisuse, Error};
 use crate::msgs::codec;
 pub use crate::msgs::message::{
     BorrowedPayload, InboundOpaqueMessage, InboundPlainMessage, OutboundChunks,
@@ -23,6 +23,13 @@ pub trait Tls13AeadAlgorithm: Send + Sync {
 
     /// The length of key in bytes required by `encrypter()` and `decrypter()`.
     fn key_len(&self) -> usize;
+
+    /// The length of IV in bytes required by `encrypter()` and `decrypter()`.
+    ///
+    /// This must be constant for the cipher suite and in the range 8..=[`Iv::MAX_LEN`].
+    fn iv_len(&self) -> usize {
+        NONCE_LEN
+    }
 
     /// Convert the key material from `key`/`iv`, into a `ConnectionTrafficSecrets` item.
     ///
@@ -172,73 +179,157 @@ impl dyn MessageDecrypter {
 }
 
 /// A write or read IV.
-#[derive(Default)]
-pub struct Iv([u8; NONCE_LEN]);
+#[derive(Clone)]
+pub struct Iv {
+    buf: [u8; Self::MAX_LEN],
+    used: usize,
+}
+
+/// An all-zero IV of [`NONCE_LEN`] bytes.
+///
+/// This is what 0.23's `#[derive(Default)]` on `Iv([u8; NONCE_LEN])` produced,
+/// and it is kept deliberately: deriving `Default` from these fields would
+/// yield a *zero-length* IV, so a provider that starts from the public default
+/// would encrypt every record under the same empty nonce. Note the trait has
+/// no way to report that, which is why this is not the variable-length path.
+impl Default for Iv {
+    fn default() -> Self {
+        Self::new(&[0u8; NONCE_LEN]).expect("NONCE_LEN is within MAX_LEN")
+    }
+}
 
 impl Iv {
-    /// Create a new `Iv` from a byte array, of precisely `NONCE_LEN` bytes.
-    #[cfg(feature = "tls12")]
-    pub fn new(value: [u8; NONCE_LEN]) -> Self {
-        Self(value)
+    /// Create a new `Iv` from a byte slice.
+    ///
+    /// Returns an error if the length of `value` exceeds [`Self::MAX_LEN`].
+    pub fn new(value: &[u8]) -> Result<Self, Error> {
+        if value.len() > Self::MAX_LEN {
+            return Err(ApiMisuse::IvLengthExceedsMaximum {
+                actual: value.len(),
+                maximum: Self::MAX_LEN,
+            }
+            .into());
+        }
+        let mut buf = [0u8; Self::MAX_LEN];
+        buf[..value.len()].copy_from_slice(value);
+        Ok(Self {
+            buf,
+            used: value.len(),
+        })
     }
 
     /// Create a new `Iv` from a byte slice, of precisely `NONCE_LEN` bytes.
     #[cfg(feature = "tls12")]
     pub fn copy(value: &[u8]) -> Self {
         debug_assert_eq!(value.len(), NONCE_LEN);
-        let mut iv = Self::new(Default::default());
-        iv.0.copy_from_slice(value);
-        iv
+        Self::new(value).expect("NONCE_LEN is within MAX_LEN")
     }
+
+    /// Return the IV length.
+    #[expect(clippy::len_without_is_empty)]
+    pub fn len(&self) -> usize {
+        self.used
+    }
+
+    /// Maximum supported IV length.
+    pub const MAX_LEN: usize = 16;
 }
 
 impl From<[u8; NONCE_LEN]> for Iv {
     fn from(bytes: [u8; NONCE_LEN]) -> Self {
-        Self(bytes)
+        Self::new(&bytes).expect("NONCE_LEN is within MAX_LEN")
     }
 }
 
 impl AsRef<[u8]> for Iv {
     fn as_ref(&self) -> &[u8] {
-        self.0.as_ref()
+        &self.buf[..self.used]
     }
 }
 
 /// A nonce.  This is unique for all messages on a connection.
-pub struct Nonce(pub [u8; NONCE_LEN]);
+pub struct Nonce {
+    buf: [u8; Iv::MAX_LEN],
+    len: usize,
+}
 
 impl Nonce {
     /// Combine an `Iv` and sequence number to produce a unique nonce.
     ///
-    /// This is `iv ^ seq` where `seq` is encoded as a 96-bit big-endian integer.
+    /// This is `iv ^ seq` where `seq` is encoded as a big-endian integer.
     #[inline]
     pub fn new(iv: &Iv, seq: u64) -> Self {
-        let mut seq_bytes = [0u8; NONCE_LEN];
-        codec::put_u64(seq, &mut seq_bytes[4..]);
-        Self::new_from_seq(iv, seq_bytes)
+        Self::new_inner(None, iv, seq)
     }
 
     /// Creates a unique nonce based on the `iv`, the packet number `pn` and multipath `path_id`.
     ///
-    /// The nonce is computed as the XOR between the `iv` and the 96-bit big-ending integer formed
+    /// The nonce is computed as the XOR between the `iv` and the big-endian integer formed
     /// by concatenating `path_id` and `pn`.
     pub fn for_path(path_id: u32, iv: &Iv, pn: u64) -> Self {
-        let mut seq_bytes = [0u8; NONCE_LEN];
-        seq_bytes[0..4].copy_from_slice(&path_id.to_be_bytes());
-        codec::put_u64(pn, &mut seq_bytes[4..]);
-        Self::new_from_seq(iv, seq_bytes)
+        Self::new_inner(Some(path_id), iv, pn)
     }
 
-    /// Creates a unique nonce based on the `iv` and sequence number `seq`.
+    /// Creates a unique nonce based on the iv and sequence number seq.
     #[inline]
-    fn new_from_seq(iv: &Iv, mut seq: [u8; NONCE_LEN]) -> Self {
-        seq.iter_mut()
-            .zip(iv.0.iter())
-            .for_each(|(s, iv)| {
-                *s ^= *iv;
-            });
+    fn new_inner(path_id: Option<u32>, iv: &Iv, seq: u64) -> Self {
+        let iv_len = iv.len();
+        let mut buf = [0u8; Iv::MAX_LEN];
 
-        Self(seq)
+        if iv_len >= 8 {
+            codec::put_u64(seq, &mut buf[iv_len - 8..iv_len]);
+            if let Some(path_id) = path_id {
+                if iv_len >= 12 {
+                    buf[iv_len - 12..iv_len - 8].copy_from_slice(&path_id.to_be_bytes());
+                }
+            }
+        } else {
+            let seq_bytes = seq.to_be_bytes();
+            buf[..iv_len].copy_from_slice(&seq_bytes[8 - iv_len..]);
+        }
+
+        buf[..iv_len]
+            .iter_mut()
+            .zip(iv.as_ref())
+            .for_each(|(s, iv)| *s ^= *iv);
+
+        Self { buf, len: iv_len }
+    }
+
+    /// Convert to a fixed-size array of length `N`.
+    ///
+    /// Returns an error if the nonce length is not `N`.
+    ///
+    /// For standard nonces, use `nonce.to_array::<NONCE_LEN>()?` or just `nonce.to_array()?`
+    /// which defaults to `NONCE_LEN`.
+    pub fn to_array<const N: usize>(&self) -> Result<[u8; N], Error> {
+        if self.len != N {
+            return Err(ApiMisuse::NonceArraySizeMismatch {
+                expected: N,
+                actual: self.len,
+            }
+            .into());
+        }
+        Ok(self.buf[..N]
+            .try_into()
+            .expect("nonce buffer conversion failed"))
+    }
+
+    /// Return the nonce value.
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.buf[..self.len]
+    }
+
+    /// Return the nonce length.
+    #[expect(clippy::len_without_is_empty)]
+    pub fn len(&self) -> usize {
+        self.len
+    }
+}
+
+impl AsRef<[u8]> for Nonce {
+    fn as_ref(&self) -> &[u8] {
+        &self.buf[..self.len]
     }
 }
 
@@ -360,5 +451,176 @@ impl MessageDecrypter for InvalidMessageDecrypter {
         _seq: u64,
     ) -> Result<InboundPlainMessage<'a>, Error> {
         Err(Error::DecryptError)
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn multipath_nonce() {
+        const PATH_ID: u32 = 3;
+        const PN: u64 = 54321;
+        const IV: [u8; 16] = 0x6b26114b9cba2b63a9e8dd4fu128.to_be_bytes();
+        const EXPECTED_NONCE: [u8; 16] = 0x6b2611489cba2b63a9e8097eu128.to_be_bytes();
+        let nonce = Nonce::for_path(PATH_ID, &Iv::new(&IV[4..]).unwrap(), PN);
+        assert_eq!(&EXPECTED_NONCE[4..], nonce.as_bytes());
+    }
+
+    #[test]
+    fn iv_default_is_twelve_zero_bytes() {
+        // 0.23's `Default` was `[u8; NONCE_LEN]` of zeroes. It must not turn
+        // into a zero-length IV, which would repeat one nonce for every record.
+        let iv = Iv::default();
+        assert_eq!(iv.len(), NONCE_LEN);
+        assert_eq!(iv.as_ref(), &[0u8; NONCE_LEN]);
+    }
+
+    #[test]
+    fn iv_len() {
+        let iv = Iv::new(&[1u8; NONCE_LEN]).unwrap();
+        assert_eq!(iv.len(), NONCE_LEN);
+
+        let short_iv = Iv::new(&[1u8, 2, 3]).unwrap();
+        assert_eq!(short_iv.len(), 3);
+
+        let empty_iv = Iv::new(&[]).unwrap();
+        assert_eq!(empty_iv.len(), 0);
+    }
+
+    #[test]
+    fn iv_as_ref() {
+        let iv_data = [1u8, 2, 3, 4, 5];
+        let iv = Iv::new(&iv_data).unwrap();
+        let iv_ref: &[u8] = iv.as_ref();
+        assert_eq!(iv_ref, &iv_data);
+    }
+
+    #[test]
+    fn nonce_with_short_iv() {
+        let short_iv = Iv::new(&[0xAA, 0xBB, 0xCC, 0xDD]).unwrap();
+        let seq = 0x1122334455667788u64;
+        let nonce = Nonce::new(&short_iv, seq);
+
+        // The nonce should XOR the last 4 bytes of seq with the IV
+        assert_eq!(nonce.len(), 4);
+        let seq_bytes = seq.to_be_bytes();
+        let expected = [
+            0xAA ^ seq_bytes[4],
+            0xBB ^ seq_bytes[5],
+            0xCC ^ seq_bytes[6],
+            0xDD ^ seq_bytes[7],
+        ];
+        assert_eq!(nonce.as_bytes(), &expected);
+    }
+
+    #[test]
+    fn nonce_len() {
+        let iv = Iv::new(&[1u8; NONCE_LEN]).unwrap();
+        let nonce = Nonce::new(&iv, 42);
+        assert_eq!(nonce.len(), NONCE_LEN);
+
+        let short_iv = Iv::new(&[1u8, 2]).unwrap();
+        let short_nonce = Nonce::new(&short_iv, 42);
+        assert_eq!(short_nonce.len(), 2);
+    }
+
+    #[test]
+    fn nonce_as_ref() {
+        let iv = Iv::new(&[1u8; NONCE_LEN]).unwrap();
+        let nonce = Nonce::new(&iv, 42);
+        let nonce_ref: &[u8] = nonce.as_ref();
+        assert_eq!(nonce_ref.len(), NONCE_LEN);
+    }
+
+    #[test]
+    fn nonce_to_array_correct_size() {
+        let iv = Iv::new(&[1u8; NONCE_LEN]).unwrap();
+        let nonce = Nonce::new(&iv, 42);
+        let array: [u8; NONCE_LEN] = nonce.to_array().unwrap();
+        assert_eq!(array.len(), NONCE_LEN);
+    }
+
+    #[test]
+    fn nonce_to_array_wrong_size() {
+        let iv = Iv::new(&[1u8; NONCE_LEN]).unwrap();
+        let nonce = Nonce::new(&iv, 42);
+        let result: Result<[u8; 16], Error> = nonce.to_array();
+        assert!(matches!(
+            result,
+            Err(Error::ApiMisuse(ApiMisuse::NonceArraySizeMismatch {
+                expected: 16,
+                actual: NONCE_LEN
+            }))
+        ));
+    }
+
+    #[test]
+    fn nonce_to_array_variable_length_error() {
+        // Create an IV with a non-standard length (8 bytes instead of 12)
+        let short_iv = Iv::new(&[0xAAu8; 8]).unwrap();
+        let nonce = Nonce::new(&short_iv, 42);
+
+        // Attempting to convert to standard NONCE_LEN should fail
+        let result: Result<[u8; NONCE_LEN], Error> = nonce.to_array();
+        if let Err(Error::ApiMisuse(ApiMisuse::NonceArraySizeMismatch { expected, actual })) =
+            result
+        {
+            assert_eq!(expected, NONCE_LEN);
+            assert_eq!(actual, 8);
+        } else {
+            panic!("Expected Error::ApiMisuse(NonceArraySizeMismatch)");
+        }
+
+        // But converting to the correct length should work
+        let result_correct: Result<[u8; 8], Error> = nonce.to_array();
+        assert!(result_correct.is_ok());
+    }
+
+    #[test]
+    fn nonce_xor_with_iv() {
+        let iv_data = [0xFFu8; NONCE_LEN];
+        let iv = Iv::new(&iv_data).unwrap();
+        let seq = 0x0000000000000001u64;
+        let nonce = Nonce::new(&iv, seq);
+
+        // The last byte should be 0xFF XOR 0x01 = 0xFE
+        let nonce_bytes = nonce.as_bytes();
+        assert_eq!(nonce_bytes[NONCE_LEN - 1], 0xFE);
+    }
+
+    #[test]
+    fn sixteen_byte_iv_tls13_roundtrip() {
+        const IV: [u8; 16] = [0x5a; 16];
+        const SEQ: u64 = 77;
+        let iv = Iv::new(&IV).unwrap();
+        assert_eq!(iv.len(), 16);
+        let nonce = Nonce::new(&iv, SEQ);
+        assert_eq!(nonce.len(), 16);
+        let arr: [u8; 16] = nonce.to_array().unwrap();
+
+        let seq_bytes = SEQ.to_be_bytes();
+        let mut expected = IV;
+        for (e, s) in expected[8..]
+            .iter_mut()
+            .zip(seq_bytes.iter())
+        {
+            *e ^= *s;
+        }
+        assert_eq!(arr, expected);
+    }
+
+    #[test]
+    fn iv_length_exceeds_maximum() {
+        let too_long_iv = [0xAAu8; Iv::MAX_LEN + 1];
+        let result = Iv::new(&too_long_iv);
+
+        assert!(matches!(
+            result,
+            Err(Error::ApiMisuse(ApiMisuse::IvLengthExceedsMaximum {
+                actual: 17,
+                maximum: 16
+            }))
+        ));
     }
 }
