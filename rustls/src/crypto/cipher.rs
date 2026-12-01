@@ -226,7 +226,7 @@ impl Iv {
     }
 
     /// Return the IV length.
-    #[expect(clippy::len_without_is_empty)]
+    #[allow(clippy::len_without_is_empty)]
     pub fn len(&self) -> usize {
         self.used
     }
@@ -321,7 +321,7 @@ impl Nonce {
     }
 
     /// Return the nonce length.
-    #[expect(clippy::len_without_is_empty)]
+    #[allow(clippy::len_without_is_empty)]
     pub fn len(&self) -> usize {
         self.len
     }
